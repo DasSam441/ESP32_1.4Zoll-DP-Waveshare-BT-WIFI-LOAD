@@ -117,6 +117,28 @@ static void draw_glyph(int x, int y, const uint8_t glyph[5], uint16_t fg, uint16
     }
 }
 
+static void draw_glyph_scaled(int x, int y, const uint8_t glyph[5], uint16_t fg, uint16_t bg, int scale)
+{
+    int col;
+    int row;
+    int sx;
+    int sy;
+    if (scale < 1) {
+        scale = 1;
+    }
+    for (col = 0; col < 6; ++col) {
+        uint8_t col_bits = (col < 5) ? glyph[col] : 0;
+        for (row = 0; row < 7; ++row) {
+            uint16_t color = (col_bits & (1 << row)) ? fg : bg;
+            for (sx = 0; sx < scale; ++sx) {
+                for (sy = 0; sy < scale; ++sy) {
+                    draw_pixel(x + col * scale + sx, y + row * scale + sy, color);
+                }
+            }
+        }
+    }
+}
+
 static void draw_char(int x, int y, char c, uint16_t fg, uint16_t bg)
 {
     if (c >= '0' && c <= '9') {
@@ -138,11 +160,41 @@ static void draw_char(int x, int y, char c, uint16_t fg, uint16_t bg)
     }
 }
 
+static void draw_char_scaled(int x, int y, char c, uint16_t fg, uint16_t bg, int scale)
+{
+    if (c >= '0' && c <= '9') {
+        draw_glyph_scaled(x, y, font_digits[c - '0'], fg, bg, scale);
+    } else if (c >= 'A' && c <= 'Z') {
+        draw_glyph_scaled(x, y, font_letters[c - 'A'], fg, bg, scale);
+    } else if (c == '%') {
+        draw_glyph_scaled(x, y, font_percent, fg, bg, scale);
+    } else if (c == '-') {
+        draw_glyph_scaled(x, y, font_dash, fg, bg, scale);
+    } else if (c == ':') {
+        draw_glyph_scaled(x, y, font_colon, fg, bg, scale);
+    } else if (c == '.') {
+        draw_glyph_scaled(x, y, font_dot, fg, bg, scale);
+    } else if (c == '/') {
+        draw_glyph_scaled(x, y, font_slash, fg, bg, scale);
+    } else {
+        draw_glyph_scaled(x, y, font_space, fg, bg, scale);
+    }
+}
+
 static void draw_text(int x, int y, const char *text, uint16_t fg, uint16_t bg)
 {
     size_t i;
     for (i = 0; text[i] != '\0'; ++i) {
         draw_char(x + (int)i * 6, y, text[i], fg, bg);
+    }
+}
+
+static void draw_text_scaled(int x, int y, const char *text, uint16_t fg, uint16_t bg, int scale)
+{
+    size_t i;
+    int step = 6 * scale;
+    for (i = 0; text[i] != '\0'; ++i) {
+        draw_char_scaled(x + (int)i * step, y, text[i], fg, bg, scale);
     }
 }
 
@@ -426,9 +478,10 @@ static esp_err_t wifi_monitor_init(void)
 
 static void display_task(void *arg)
 {
-    const uint16_t bg = rgb565(7, 18, 26);
+    const uint16_t bg = rgb565(0, 0, 0);
     const uint16_t fg = rgb565(238, 243, 248);
     const uint16_t accent = rgb565(69, 198, 161);
+    const int scale = 2;
     char line[96];
     wifi_stats_t wifi;
     bt_stats_t bt;
@@ -441,28 +494,21 @@ static void display_task(void *arg)
         xSemaphoreGive(s_stats_mutex);
 
         clear_screen(bg);
-        draw_text(8, 10, "ORIGINAL FW LOAD", accent, bg);
+        draw_text_scaled(8, 12, "WIFI+BT LOAD", accent, bg, scale);
 
-        snprintf(line, sizeof(line), "WIFI 2.4: %d%%", wifi.load_percent);
-        draw_text(8, 36, line, fg, bg);
-        snprintf(line, sizeof(line), "AP:%u UNI:%u", (unsigned int)wifi.ap_count, (unsigned int)wifi.unique_channels);
-        draw_text(8, 50, line, fg, bg);
-        snprintf(line, sizeof(line), "RSSI S:%d A:%d", wifi.strongest_rssi, wifi.avg_rssi);
-        draw_text(8, 64, line, fg, bg);
-        snprintf(line, sizeof(line), "CH%d:%d CH%d:%d CH%d:%d",
-                 wifi.top_ch[0], wifi.top_hits[0],
-                 wifi.top_ch[1], wifi.top_hits[1],
-                 wifi.top_ch[2], wifi.top_hits[2]);
-        draw_text(8, 78, line, fg, bg);
+        snprintf(line, sizeof(line), "WIFI 2.4 %d%%", wifi.load_percent);
+        draw_text_scaled(8, 48, line, fg, bg, scale);
+        snprintf(line, sizeof(line), "APS %u CH %u", (unsigned int)wifi.ap_count, (unsigned int)wifi.unique_channels);
+        draw_text_scaled(8, 72, line, fg, bg, scale);
+        snprintf(line, sizeof(line), "RSSI %d/%d", wifi.strongest_rssi, wifi.avg_rssi);
+        draw_text_scaled(8, 96, line, fg, bg, scale);
 
-        draw_text(8, 108, "BT LOAD", accent, bg);
-        snprintf(line, sizeof(line), "BT: %d%%", bt.load_percent);
-        draw_text(8, 134, line, fg, bg);
-        snprintf(line, sizeof(line), "ADV/S:%u UNI:%u", (unsigned int)bt.adv_per_sec, (unsigned int)bt.unique_devices);
-        draw_text(8, 148, line, fg, bg);
-        snprintf(line, sizeof(line), "STATE:%s", bt.state[0] ? bt.state : "INIT");
-        draw_text(8, 162, line, fg, bg);
-        draw_text(8, 190, "5GHZ WIFI: N/A ON ESP32-S3", fg, bg);
+        snprintf(line, sizeof(line), "BT LOAD %d%%", bt.load_percent);
+        draw_text_scaled(8, 136, line, accent, bg, scale);
+        snprintf(line, sizeof(line), "ADV %u DEV %u", (unsigned int)bt.adv_per_sec, (unsigned int)bt.unique_devices);
+        draw_text_scaled(8, 160, line, fg, bg, scale);
+        snprintf(line, sizeof(line), "STATE %s", bt.state[0] ? bt.state : "INIT");
+        draw_text_scaled(8, 184, line, fg, bg, scale);
 
         flush_screen();
         ESP_LOGI(TAG, "WIFI24=%d%% AP=%u UNI_CH=%u RSSI_S=%d RSSI_A=%d | BT=%d%% ADV_S=%u UNI=%u STATE=%s",
