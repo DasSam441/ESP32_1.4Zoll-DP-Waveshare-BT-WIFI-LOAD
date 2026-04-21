@@ -28,6 +28,7 @@
 #define SAFE_Y 8
 #define WIFI_SCAN_MAX_APS 64
 #define WIFI_DEVICE_MAX 32
+#define WIFI_CLIENT_MAX 48
 #define BT_DEVICE_MAX 48
 #define BT_SCAN_WINDOW_MS 1000
 #define BT_UNIQUE_TRACK_MAX 128
@@ -47,6 +48,8 @@ static uint8_t s_ble_addr_type;
 static i2c_master_bus_handle_t s_touch_i2c_bus;
 static i2c_master_dev_handle_t s_touch_i2c_dev;
 static bool s_touch_ready;
+static uint8_t s_sta_mac[6];
+static portMUX_TYPE s_wifi_client_lock = portMUX_INITIALIZER_UNLOCKED;
 
 typedef struct {
     int load_percent;
@@ -73,6 +76,12 @@ typedef struct {
 } wifi_device_t;
 
 typedef struct {
+    uint8_t mac[6];
+    int rssi;
+    uint32_t seen;
+} wifi_client_t;
+
+typedef struct {
     uint8_t addr[6];
     char name[24];
     int rssi;
@@ -82,10 +91,13 @@ typedef struct {
 static wifi_stats_t s_wifi_stats;
 static bt_stats_t s_bt_stats;
 static wifi_device_t s_wifi_devices[WIFI_DEVICE_MAX];
+static wifi_client_t s_wifi_clients[WIFI_CLIENT_MAX];
 static bt_device_t s_bt_devices[BT_DEVICE_MAX];
 static size_t s_wifi_device_count;
+static size_t s_wifi_client_count;
 static size_t s_bt_device_count;
 static size_t s_view_page;
+static uint32_t s_wifi_client_seen_counter;
 static uint32_t s_bt_seen_counter;
 static int64_t s_bt_window_start_us;
 static uint32_t s_bt_adv_count;
@@ -141,12 +153,6 @@ static void copy_normalized_text(char *dst, size_t dst_len, const char *src, siz
     dst[i] = '\0';
 }
 
-static void format_bt_addr(char *dst, size_t dst_len, const uint8_t addr[6])
-{
-    snprintf(dst, dst_len, "%02X:%02X:%02X:%02X:%02X:%02X",
-             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
-}
-
 static size_t list_page_count(size_t item_count)
 {
     size_t pages = (item_count + LIST_LINES_PER_PAGE - 1) / LIST_LINES_PER_PAGE;
@@ -185,6 +191,84 @@ static void sort_bt_devices(bt_device_t *list, size_t count)
         list[j] = key;
     }
 }
+
+static void sort_wifi_clients(wifi_client_t *list, size_t count)
+{
+    size_t i;
+    size_t j;
+    for (i = 1; i < count; ++i) {
+        wifi_client_t key = list[i];
+        j = i;
+        while (j > 0 && list[j - 1].rssi < key.rssi) {
+            list[j] = list[j - 1];
+            --j;
+        }
+        list[j] = key;
+    }
+}
+
+static const char *wifi_vendor_name(const uint8_t mac[6])
+{
+    uint32_t oui = ((uint32_t)mac[0] << 16) | ((uint32_t)mac[1] << 8) | mac[2];
+    if ((mac[0] & 0x02) != 0) {
+        return "RANDOM";
+    }
+    switch (oui) {
+    case 0xA4B197:
+    case 0xC89AB7:
+    case 0x8C8590:
+        return "APPLE";
+    case 0xE4F14C:
+    case 0x7CFD6B:
+        return "SAMSUNG";
+    case 0xF4F5E8:
+    case 0xD46E0E:
+        return "XIAOMI";
+    case 0x3C5A37:
+    case 0x2C3AE8:
+        return "GOOGLE";
+    case 0x70A8D3:
+    case 0xE8B470:
+        return "HUAWEI";
+    case 0x60A44C:
+    case 0xA44CC8:
+        return "OPPO";
+    default:
+        return "CLIENT";
+    }
+}
+
+static const char *bt_company_name(uint16_t company_id)
+{
+    switch (company_id) {
+    case 0x004C:
+        return "APPLE";
+    case 0x0006:
+        return "MICROSOFT";
+    case 0x0075:
+        return "SAMSUNG";
+    case 0x000F:
+        return "BROADCOM";
+    case 0x0131:
+        return "XIAOMI";
+    case 0x00E0:
+        return "GOOGLE";
+    case 0x000A:
+        return "CSR";
+    default:
+        return NULL;
+    }
+}
+
+typedef struct {
+    uint16_t frame_ctrl;
+    uint16_t duration_id;
+    uint8_t addr1[6];
+    uint8_t addr2[6];
+    uint8_t addr3[6];
+    uint16_t seq_ctrl;
+    uint8_t addr4[6];
+} __attribute__((packed)) wifi_ieee80211_mac_hdr_t;
 
 static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -439,6 +523,81 @@ static void wifi_scan_task(void *arg)
     }
 }
 
+static int wifi_client_find(const uint8_t mac[6])
+{
+    size_t i;
+    for (i = 0; i < s_wifi_client_count; ++i) {
+        if (memcmp(s_wifi_clients[i].mac, mac, 6) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int wifi_client_alloc_slot(void)
+{
+    size_t i;
+    if (s_wifi_client_count < WIFI_CLIENT_MAX) {
+        return (int)(s_wifi_client_count++);
+    }
+    size_t oldest = 0;
+    for (i = 1; i < s_wifi_client_count; ++i) {
+        if (s_wifi_clients[i].seen < s_wifi_clients[oldest].seen) {
+            oldest = i;
+        }
+    }
+    return (int)oldest;
+}
+
+static void wifi_client_update(const uint8_t mac[6], int rssi)
+{
+    int idx = wifi_client_find(mac);
+    if (idx < 0) {
+        idx = wifi_client_alloc_slot();
+        memcpy(s_wifi_clients[idx].mac, mac, 6);
+        s_wifi_clients[idx].rssi = rssi;
+    } else if (rssi > s_wifi_clients[idx].rssi) {
+        s_wifi_clients[idx].rssi = rssi;
+    } else {
+        s_wifi_clients[idx].rssi = (s_wifi_clients[idx].rssi * 3 + rssi) / 4;
+    }
+    s_wifi_clients[idx].seen = ++s_wifi_client_seen_counter;
+}
+
+static void wifi_promiscuous_cb(void *buf, wifi_promiscuous_pkt_type_t type)
+{
+    const wifi_promiscuous_pkt_t *ppkt = (const wifi_promiscuous_pkt_t *)buf;
+    const wifi_ieee80211_mac_hdr_t *hdr;
+    uint16_t fc;
+    bool to_ds;
+    bool from_ds;
+    const uint8_t *src;
+
+    if (type != WIFI_PKT_DATA || ppkt == NULL) {
+        return;
+    }
+
+    hdr = (const wifi_ieee80211_mac_hdr_t *)ppkt->payload;
+    fc = hdr->frame_ctrl;
+    to_ds = (fc & 0x0100U) != 0;
+    from_ds = (fc & 0x0200U) != 0;
+    if (!to_ds || from_ds) {
+        return;
+    }
+
+    src = hdr->addr2;
+    if ((src[0] & 0x01) != 0) {
+        return;
+    }
+    if (memcmp(src, s_sta_mac, 6) == 0) {
+        return;
+    }
+
+    portENTER_CRITICAL(&s_wifi_client_lock);
+    wifi_client_update(src, ppkt->rx_ctrl.rssi);
+    portEXIT_CRITICAL(&s_wifi_client_lock);
+}
+
 static int bt_find_device(const uint8_t addr[6])
 {
     size_t i;
@@ -466,19 +625,25 @@ static int bt_alloc_device_slot(void)
     return (int)oldest;
 }
 
-static void bt_update_device(const uint8_t addr[6], int rssi, const char *name, size_t name_len)
+static void bt_update_device(const uint8_t addr[6], int rssi, const char *name, size_t name_len, uint16_t company_id)
 {
+    char fallback[24];
+    const char *company = bt_company_name(company_id);
     int idx = bt_find_device(addr);
     if (idx < 0) {
         idx = bt_alloc_device_slot();
         memcpy(s_bt_devices[idx].addr, addr, 6);
-        format_bt_addr(s_bt_devices[idx].name, sizeof(s_bt_devices[idx].name), addr);
+        snprintf(fallback, sizeof(fallback), "BT-%02X%02X", addr[1], addr[0]);
+        copy_normalized_text(s_bt_devices[idx].name, sizeof(s_bt_devices[idx].name), fallback, sizeof(fallback));
     }
     s_bt_devices[idx].rssi = rssi;
     s_bt_devices[idx].seen = ++s_bt_seen_counter;
 
     if (name != NULL && name_len > 0) {
         copy_normalized_text(s_bt_devices[idx].name, sizeof(s_bt_devices[idx].name), name, name_len);
+    } else if (company != NULL) {
+        snprintf(fallback, sizeof(fallback), "%s-%02X%02X", company, addr[1], addr[0]);
+        copy_normalized_text(s_bt_devices[idx].name, sizeof(s_bt_devices[idx].name), fallback, sizeof(fallback));
     }
 }
 
@@ -522,6 +687,7 @@ static int bt_gap_event(struct ble_gap_event *event, void *arg)
         struct ble_hs_adv_fields fields;
         const char *name_ptr = NULL;
         size_t name_len = 0;
+        uint16_t company_id = 0;
         int parse_rc;
         const uint8_t *addr = event->disc.addr.val;
 
@@ -530,6 +696,9 @@ static int bt_gap_event(struct ble_gap_event *event, void *arg)
             name_ptr = (const char *)fields.name;
             name_len = fields.name_len;
         }
+        if (parse_rc == 0 && fields.mfg_data_len >= 2) {
+            company_id = (uint16_t)fields.mfg_data[0] | ((uint16_t)fields.mfg_data[1] << 8);
+        }
 
         xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
         s_bt_adv_count++;
@@ -537,7 +706,7 @@ static int bt_gap_event(struct ble_gap_event *event, void *arg)
             memcpy(s_bt_unique_addrs[s_bt_unique_count], addr, 6);
             s_bt_unique_count++;
         }
-        bt_update_device(addr, event->disc.rssi, name_ptr, name_len);
+        bt_update_device(addr, event->disc.rssi, name_ptr, name_len, company_id);
         xSemaphoreGive(s_stats_mutex);
         return 0;
     }
@@ -635,6 +804,9 @@ static esp_err_t bt_monitor_init(void)
 static esp_err_t wifi_monitor_init(void)
 {
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    wifi_promiscuous_filter_t promisc_filter = {
+        .filter_mask = WIFI_PROMIS_FILTER_MASK_DATA
+    };
     static esp_netif_t *sta_netif;
     esp_err_t err;
 
@@ -662,6 +834,10 @@ static esp_err_t wifi_monitor_init(void)
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
         return err;
     }
+    ESP_RETURN_ON_ERROR(esp_wifi_get_mac(WIFI_IF_STA, s_sta_mac), TAG, "wifi get mac failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_promiscuous_filter(&promisc_filter), TAG, "wifi promisc filter failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_promiscuous_rx_cb(wifi_promiscuous_cb), TAG, "wifi promisc cb failed");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_promiscuous(true), TAG, "wifi promisc enable failed");
     return ESP_OK;
 }
 
@@ -726,8 +902,12 @@ static void touch_advance_page(void)
     size_t total_entries;
     size_t total_pages;
 
+    portENTER_CRITICAL(&s_wifi_client_lock);
+    total_entries = s_wifi_client_count;
+    portEXIT_CRITICAL(&s_wifi_client_lock);
+
     xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
-    total_entries = s_wifi_device_count + s_bt_device_count;
+    total_entries += s_wifi_device_count + s_bt_device_count;
     total_pages = 1 + list_page_count(total_entries);
     s_view_page = (s_view_page + 1) % total_pages;
     xSemaphoreGive(s_stats_mutex);
@@ -767,8 +947,10 @@ static void display_task(void *arg)
     wifi_stats_t wifi;
     bt_stats_t bt;
     wifi_device_t wifi_list[WIFI_DEVICE_MAX];
+    wifi_client_t wifi_client_list[WIFI_CLIENT_MAX];
     bt_device_t bt_list[BT_DEVICE_MAX];
     size_t wifi_count;
+    size_t wifi_client_count;
     size_t bt_count;
     size_t view_page;
     size_t total_entries;
@@ -787,8 +969,14 @@ static void display_task(void *arg)
         view_page = s_view_page;
         xSemaphoreGive(s_stats_mutex);
 
+        portENTER_CRITICAL(&s_wifi_client_lock);
+        wifi_client_count = s_wifi_client_count;
+        memcpy(wifi_client_list, s_wifi_clients, sizeof(wifi_client_t) * wifi_client_count);
+        portEXIT_CRITICAL(&s_wifi_client_lock);
+
         sort_bt_devices(bt_list, bt_count);
-        total_entries = wifi_count + bt_count;
+        sort_wifi_clients(wifi_client_list, wifi_client_count);
+        total_entries = wifi_client_count + bt_count + wifi_count;
         list_pages = list_page_count(total_entries);
         total_pages = 1 + list_pages;
 
@@ -839,11 +1027,17 @@ static void display_task(void *arg)
             } else {
                 for (idx = start; idx < end; ++idx, ++row) {
                     int y = SAFE_Y + 52 + (int)row * 18;
-                    if (idx < wifi_count) {
-                        snprintf(line, sizeof(line), "W %3d %s", wifi_list[idx].rssi, wifi_list[idx].name);
-                    } else {
-                        size_t bt_idx = idx - wifi_count;
+                    if (idx < wifi_client_count) {
+                        const wifi_client_t *client = &wifi_client_list[idx];
+                        const char *vendor = wifi_vendor_name(client->mac);
+                        snprintf(line, sizeof(line), "C %3d %s-%02X%02X",
+                                 client->rssi, vendor, client->mac[1], client->mac[0]);
+                    } else if (idx < wifi_client_count + bt_count) {
+                        size_t bt_idx = idx - wifi_client_count;
                         snprintf(line, sizeof(line), "B %3d %s", bt_list[bt_idx].rssi, bt_list[bt_idx].name);
+                    } else {
+                        size_t ap_idx = idx - wifi_client_count - bt_count;
+                        snprintf(line, sizeof(line), "A %3d %s", wifi_list[ap_idx].rssi, wifi_list[ap_idx].name);
                     }
                     draw_text_scaled(SAFE_X + 2, y, line, fg, bg, 1);
                 }
@@ -851,9 +1045,10 @@ static void display_task(void *arg)
         }
 
         flush_screen();
-        ESP_LOGI(TAG, "WIFI24=%d%% AP=%u UNI_CH=%u RSSI_S=%d RSSI_A=%d | BT=%d%% ADV_S=%u UNI=%u STATE=%s",
+        ESP_LOGI(TAG, "WIFI24=%d%% AP=%u WCLI=%u UNI_CH=%u RSSI_S=%d RSSI_A=%d | BT=%d%% ADV_S=%u UNI=%u STATE=%s",
                  wifi.load_percent,
                  (unsigned int)wifi.ap_count,
+                 (unsigned int)wifi_client_count,
                  (unsigned int)wifi.unique_channels,
                  wifi.strongest_rssi,
                  wifi.avg_rssi,
@@ -884,10 +1079,13 @@ void app_main(void)
     memset(&s_wifi_stats, 0, sizeof(s_wifi_stats));
     memset(&s_bt_stats, 0, sizeof(s_bt_stats));
     memset(s_wifi_devices, 0, sizeof(s_wifi_devices));
+    memset(s_wifi_clients, 0, sizeof(s_wifi_clients));
     memset(s_bt_devices, 0, sizeof(s_bt_devices));
     s_wifi_device_count = 0;
+    s_wifi_client_count = 0;
     s_bt_device_count = 0;
     s_view_page = 0;
+    s_wifi_client_seen_counter = 0;
     s_bt_seen_counter = 0;
     strncpy(s_bt_stats.state, "INIT", sizeof(s_bt_stats.state) - 1);
 
