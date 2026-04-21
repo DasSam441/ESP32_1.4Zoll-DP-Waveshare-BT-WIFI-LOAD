@@ -2,6 +2,8 @@
 #include <string.h>
 
 #include "bsp_display.h"
+#include "driver/gpio.h"
+#include "driver/i2c_master.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
 #include "esp_err.h"
@@ -15,15 +17,25 @@
 #include "freertos/task.h"
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
+#include "host/ble_hs_adv.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "nvs_flash.h"
 
 #define LCD_W 172
 #define LCD_H 320
+#define SAFE_X 6
+#define SAFE_Y 8
 #define WIFI_SCAN_MAX_APS 64
+#define WIFI_DEVICE_MAX 32
+#define BT_DEVICE_MAX 48
 #define BT_SCAN_WINDOW_MS 1000
 #define BT_UNIQUE_TRACK_MAX 128
+#define TOUCH_I2C_PORT 0
+#define TOUCH_PIN_SDA GPIO_NUM_42
+#define TOUCH_PIN_SCL GPIO_NUM_41
+#define TOUCH_I2C_ADDR 0x63
+#define LIST_LINES_PER_PAGE 14
 
 static const char *TAG = "LOAD_MON";
 
@@ -32,6 +44,9 @@ static esp_lcd_panel_handle_t s_panel_handle = NULL;
 static uint16_t s_framebuffer[LCD_W * LCD_H];
 static SemaphoreHandle_t s_stats_mutex;
 static uint8_t s_ble_addr_type;
+static i2c_master_bus_handle_t s_touch_i2c_bus;
+static i2c_master_dev_handle_t s_touch_i2c_dev;
+static bool s_touch_ready;
 
 typedef struct {
     int load_percent;
@@ -52,8 +67,26 @@ typedef struct {
     esp_err_t last_error;
 } bt_stats_t;
 
+typedef struct {
+    char name[24];
+    int rssi;
+} wifi_device_t;
+
+typedef struct {
+    uint8_t addr[6];
+    char name[24];
+    int rssi;
+    uint32_t seen;
+} bt_device_t;
+
 static wifi_stats_t s_wifi_stats;
 static bt_stats_t s_bt_stats;
+static wifi_device_t s_wifi_devices[WIFI_DEVICE_MAX];
+static bt_device_t s_bt_devices[BT_DEVICE_MAX];
+static size_t s_wifi_device_count;
+static size_t s_bt_device_count;
+static size_t s_view_page;
+static uint32_t s_bt_seen_counter;
 static int64_t s_bt_window_start_us;
 static uint32_t s_bt_adv_count;
 static uint8_t s_bt_unique_addrs[BT_UNIQUE_TRACK_MAX][6];
@@ -81,6 +114,77 @@ static const uint8_t font_letters[][5] = {
     {0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},{0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,0x08,0x14,0x63},
     {0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43}
 };
+
+static char normalize_char(char c)
+{
+    if (c >= 'a' && c <= 'z') {
+        return (char)(c - ('a' - 'A'));
+    }
+    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+        return c;
+    }
+    if (c == ' ' || c == '-' || c == ':' || c == '.' || c == '/' || c == '%') {
+        return c;
+    }
+    return '-';
+}
+
+static void copy_normalized_text(char *dst, size_t dst_len, const char *src, size_t src_len)
+{
+    size_t i;
+    if (dst_len == 0) {
+        return;
+    }
+    for (i = 0; i + 1 < dst_len && i < src_len && src[i] != '\0'; ++i) {
+        dst[i] = normalize_char(src[i]);
+    }
+    dst[i] = '\0';
+}
+
+static void format_bt_addr(char *dst, size_t dst_len, const uint8_t addr[6])
+{
+    snprintf(dst, dst_len, "%02X:%02X:%02X:%02X:%02X:%02X",
+             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+}
+
+static size_t list_page_count(size_t item_count)
+{
+    size_t pages = (item_count + LIST_LINES_PER_PAGE - 1) / LIST_LINES_PER_PAGE;
+    if (pages == 0) {
+        pages = 1;
+    }
+    return pages;
+}
+
+static void sort_wifi_devices(wifi_device_t *list, size_t count)
+{
+    size_t i;
+    size_t j;
+    for (i = 1; i < count; ++i) {
+        wifi_device_t key = list[i];
+        j = i;
+        while (j > 0 && list[j - 1].rssi < key.rssi) {
+            list[j] = list[j - 1];
+            --j;
+        }
+        list[j] = key;
+    }
+}
+
+static void sort_bt_devices(bt_device_t *list, size_t count)
+{
+    size_t i;
+    size_t j;
+    for (i = 1; i < count; ++i) {
+        bt_device_t key = list[i];
+        j = i;
+        while (j > 0 && list[j - 1].rssi < key.rssi) {
+            list[j] = list[j - 1];
+            --j;
+        }
+        list[j] = key;
+    }
+}
 
 static uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
 {
@@ -141,6 +245,7 @@ static void draw_glyph_scaled(int x, int y, const uint8_t glyph[5], uint16_t fg,
 
 static void draw_char(int x, int y, char c, uint16_t fg, uint16_t bg)
 {
+    c = normalize_char(c);
     if (c >= '0' && c <= '9') {
         draw_glyph(x, y, font_digits[c - '0'], fg, bg);
     } else if (c >= 'A' && c <= 'Z') {
@@ -162,6 +267,11 @@ static void draw_char(int x, int y, char c, uint16_t fg, uint16_t bg)
 
 static void draw_char_scaled(int x, int y, char c, uint16_t fg, uint16_t bg, int scale)
 {
+    if (scale <= 1) {
+        draw_char(x, y, c, fg, bg);
+        return;
+    }
+    c = normalize_char(c);
     if (c >= '0' && c <= '9') {
         draw_glyph_scaled(x, y, font_digits[c - '0'], fg, bg, scale);
     } else if (c >= 'A' && c <= 'Z') {
@@ -178,14 +288,6 @@ static void draw_char_scaled(int x, int y, char c, uint16_t fg, uint16_t bg, int
         draw_glyph_scaled(x, y, font_slash, fg, bg, scale);
     } else {
         draw_glyph_scaled(x, y, font_space, fg, bg, scale);
-    }
-}
-
-static void draw_text(int x, int y, const char *text, uint16_t fg, uint16_t bg)
-{
-    size_t i;
-    for (i = 0; text[i] != '\0'; ++i) {
-        draw_char(x + (int)i * 6, y, text[i], fg, bg);
     }
 }
 
@@ -252,6 +354,8 @@ static esp_err_t wifi_collect(wifi_stats_t *stats)
     float density;
     float spread;
     float signal;
+    wifi_device_t list[WIFI_DEVICE_MAX];
+    size_t list_count = 0;
 
     memset(stats, 0, sizeof(*stats));
     stats->strongest_rssi = -127;
@@ -270,6 +374,19 @@ static esp_err_t wifi_collect(wifi_stats_t *stats)
             strongest = records[i].rssi;
         }
         rssi_sum += records[i].rssi;
+
+        if (list_count < WIFI_DEVICE_MAX) {
+            char tmp_name[24];
+            if (records[i].ssid[0] != '\0') {
+                copy_normalized_text(tmp_name, sizeof(tmp_name), (const char *)records[i].ssid, sizeof(records[i].ssid));
+            } else {
+                snprintf(tmp_name, sizeof(tmp_name), "%02X:%02X:%02X",
+                         records[i].bssid[3], records[i].bssid[4], records[i].bssid[5]);
+            }
+            copy_normalized_text(list[list_count].name, sizeof(list[list_count].name), tmp_name, sizeof(tmp_name));
+            list[list_count].rssi = records[i].rssi;
+            ++list_count;
+        }
     }
     stats->strongest_rssi = strongest;
     if (count > 0) {
@@ -296,6 +413,11 @@ static esp_err_t wifi_collect(wifi_stats_t *stats)
     }
     stats->load_percent = (int)(load * 100.0f + 0.5f);
     wifi_update_top_channels(channel_hits, stats);
+    sort_wifi_devices(list, list_count);
+    xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
+    memcpy(s_wifi_devices, list, sizeof(wifi_device_t) * list_count);
+    s_wifi_device_count = list_count;
+    xSemaphoreGive(s_stats_mutex);
     stats->last_error = ESP_OK;
     return ESP_OK;
 }
@@ -314,6 +436,49 @@ static void wifi_scan_task(void *arg)
         s_wifi_stats = next;
         xSemaphoreGive(s_stats_mutex);
         vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+}
+
+static int bt_find_device(const uint8_t addr[6])
+{
+    size_t i;
+    for (i = 0; i < s_bt_device_count; ++i) {
+        if (memcmp(s_bt_devices[i].addr, addr, 6) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int bt_alloc_device_slot(void)
+{
+    size_t i;
+    if (s_bt_device_count < BT_DEVICE_MAX) {
+        return (int)(s_bt_device_count++);
+    }
+    /* Replace oldest entry when table is full. */
+    size_t oldest = 0;
+    for (i = 1; i < s_bt_device_count; ++i) {
+        if (s_bt_devices[i].seen < s_bt_devices[oldest].seen) {
+            oldest = i;
+        }
+    }
+    return (int)oldest;
+}
+
+static void bt_update_device(const uint8_t addr[6], int rssi, const char *name, size_t name_len)
+{
+    int idx = bt_find_device(addr);
+    if (idx < 0) {
+        idx = bt_alloc_device_slot();
+        memcpy(s_bt_devices[idx].addr, addr, 6);
+        format_bt_addr(s_bt_devices[idx].name, sizeof(s_bt_devices[idx].name), addr);
+    }
+    s_bt_devices[idx].rssi = rssi;
+    s_bt_devices[idx].seen = ++s_bt_seen_counter;
+
+    if (name != NULL && name_len > 0) {
+        copy_normalized_text(s_bt_devices[idx].name, sizeof(s_bt_devices[idx].name), name, name_len);
     }
 }
 
@@ -354,12 +519,26 @@ static int bt_gap_event(struct ble_gap_event *event, void *arg)
     (void)arg;
     switch (event->type) {
     case BLE_GAP_EVENT_DISC: {
+        struct ble_hs_adv_fields fields;
+        const char *name_ptr = NULL;
+        size_t name_len = 0;
+        int parse_rc;
         const uint8_t *addr = event->disc.addr.val;
+
+        parse_rc = ble_hs_adv_parse_fields(&fields, event->disc.data, event->disc.length_data);
+        if (parse_rc == 0 && fields.name != NULL && fields.name_len > 0) {
+            name_ptr = (const char *)fields.name;
+            name_len = fields.name_len;
+        }
+
+        xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
         s_bt_adv_count++;
         if (!bt_addr_seen(addr) && s_bt_unique_count < BT_UNIQUE_TRACK_MAX) {
             memcpy(s_bt_unique_addrs[s_bt_unique_count], addr, 6);
             s_bt_unique_count++;
         }
+        bt_update_device(addr, event->disc.rssi, name_ptr, name_len);
+        xSemaphoreGive(s_stats_mutex);
         return 0;
     }
     default:
@@ -371,14 +550,25 @@ static void bt_metrics_task(void *arg)
 {
     (void)arg;
     while (true) {
+        uint32_t adv_count_snapshot;
+        uint16_t unique_snapshot;
+        bool keep_err = false;
         int64_t now_us = esp_timer_get_time();
         uint32_t elapsed_ms = (uint32_t)((now_us - s_bt_window_start_us) / 1000);
         bt_stats_t next = {0};
         if (elapsed_ms == 0) {
             elapsed_ms = BT_SCAN_WINDOW_MS;
         }
-        next.adv_per_sec = (uint16_t)((s_bt_adv_count * 1000U) / elapsed_ms);
-        next.unique_devices = (uint16_t)s_bt_unique_count;
+
+        xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
+        adv_count_snapshot = s_bt_adv_count;
+        unique_snapshot = (uint16_t)s_bt_unique_count;
+        keep_err = (strncmp(s_bt_stats.state, "ERR", 3) == 0);
+        bt_start_window();
+        xSemaphoreGive(s_stats_mutex);
+
+        next.adv_per_sec = (uint16_t)((adv_count_snapshot * 1000U) / elapsed_ms);
+        next.unique_devices = unique_snapshot;
         {
             float adv_score = ((float)next.adv_per_sec) / 80.0f;
             float unique_score = ((float)next.unique_devices) / 40.0f;
@@ -392,14 +582,13 @@ static void bt_metrics_task(void *arg)
         strncpy(next.state, "SCAN", sizeof(next.state) - 1);
 
         xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
-        if (strncmp(s_bt_stats.state, "ERR", 3) == 0) {
+        if (keep_err) {
             next.last_error = s_bt_stats.last_error;
             strncpy(next.state, "ERR", sizeof(next.state) - 1);
         }
         s_bt_stats = next;
         xSemaphoreGive(s_stats_mutex);
 
-        bt_start_window();
         vTaskDelay(pdMS_TO_TICKS(BT_SCAN_WINDOW_MS));
     }
 }
@@ -417,8 +606,8 @@ static void bt_on_sync(void)
     xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
     strncpy(s_bt_stats.state, "SCAN", sizeof(s_bt_stats.state) - 1);
     s_bt_stats.last_error = ESP_OK;
-    xSemaphoreGive(s_stats_mutex);
     bt_start_window();
+    xSemaphoreGive(s_stats_mutex);
     rc = bt_start_scan(BLE_HS_FOREVER);
     if (rc != 0) {
         xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
@@ -476,39 +665,190 @@ static esp_err_t wifi_monitor_init(void)
     return ESP_OK;
 }
 
+static esp_err_t touch_init(void)
+{
+    i2c_master_bus_config_t bus_cfg = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = TOUCH_I2C_PORT,
+        .scl_io_num = TOUCH_PIN_SCL,
+        .sda_io_num = TOUCH_PIN_SDA,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = 1,
+    };
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = TOUCH_I2C_ADDR,
+        .scl_speed_hz = 400000,
+    };
+
+    ESP_RETURN_ON_ERROR(i2c_new_master_bus(&bus_cfg, &s_touch_i2c_bus), TAG, "touch i2c bus init failed");
+    ESP_RETURN_ON_ERROR(i2c_master_bus_add_device(s_touch_i2c_bus, &dev_cfg, &s_touch_i2c_dev), TAG, "touch device add failed");
+    s_touch_ready = true;
+    return ESP_OK;
+}
+
+static bool touch_read_pressed(uint16_t *x, uint16_t *y)
+{
+    uint8_t reg = 0x01;
+    uint8_t data[14] = {0};
+    uint8_t points;
+    esp_err_t err;
+
+    if (!s_touch_ready || s_touch_i2c_dev == NULL) {
+        return false;
+    }
+
+    err = i2c_master_transmit(s_touch_i2c_dev, &reg, 1, 20);
+    if (err != ESP_OK) {
+        return false;
+    }
+    err = i2c_master_receive(s_touch_i2c_dev, data, sizeof(data), 20);
+    if (err != ESP_OK) {
+        return false;
+    }
+
+    points = data[1] & 0x0F;
+    if (points == 0) {
+        return false;
+    }
+
+    if (x != NULL) {
+        *x = (uint16_t)(((data[2] & 0x0F) << 8) | data[3]);
+    }
+    if (y != NULL) {
+        *y = (uint16_t)(((data[4] & 0x0F) << 8) | data[5]);
+    }
+    return true;
+}
+
+static void touch_advance_page(void)
+{
+    size_t total_entries;
+    size_t total_pages;
+
+    xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
+    total_entries = s_wifi_device_count + s_bt_device_count;
+    total_pages = 1 + list_page_count(total_entries);
+    s_view_page = (s_view_page + 1) % total_pages;
+    xSemaphoreGive(s_stats_mutex);
+}
+
+static void touch_task(void *arg)
+{
+    bool was_pressed = false;
+    int64_t last_touch_ms = 0;
+    (void)arg;
+
+    while (true) {
+        uint16_t x = 0;
+        uint16_t y = 0;
+        bool pressed = touch_read_pressed(&x, &y);
+        int64_t now_ms = esp_timer_get_time() / 1000;
+
+        if (pressed && !was_pressed && (now_ms - last_touch_ms) > 250) {
+            touch_advance_page();
+            last_touch_ms = now_ms;
+            ESP_LOGI(TAG, "touch x=%u y=%u -> page next", (unsigned int)x, (unsigned int)y);
+        }
+
+        was_pressed = pressed;
+        vTaskDelay(pdMS_TO_TICKS(60));
+    }
+}
+
 static void display_task(void *arg)
 {
     const uint16_t bg = rgb565(0, 0, 0);
     const uint16_t fg = rgb565(238, 243, 248);
     const uint16_t accent = rgb565(69, 198, 161);
-    const int scale = 2;
+    const uint16_t dim = rgb565(140, 150, 160);
+    const int scale_dashboard = 2;
     char line[96];
     wifi_stats_t wifi;
     bt_stats_t bt;
+    wifi_device_t wifi_list[WIFI_DEVICE_MAX];
+    bt_device_t bt_list[BT_DEVICE_MAX];
+    size_t wifi_count;
+    size_t bt_count;
+    size_t view_page;
+    size_t total_entries;
+    size_t list_pages;
+    size_t total_pages;
     (void)arg;
 
     while (true) {
         xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
         wifi = s_wifi_stats;
         bt = s_bt_stats;
+        wifi_count = s_wifi_device_count;
+        bt_count = s_bt_device_count;
+        memcpy(wifi_list, s_wifi_devices, sizeof(wifi_device_t) * wifi_count);
+        memcpy(bt_list, s_bt_devices, sizeof(bt_device_t) * bt_count);
+        view_page = s_view_page;
         xSemaphoreGive(s_stats_mutex);
 
+        sort_bt_devices(bt_list, bt_count);
+        total_entries = wifi_count + bt_count;
+        list_pages = list_page_count(total_entries);
+        total_pages = 1 + list_pages;
+
+        if (view_page >= total_pages) {
+            view_page = 0;
+            xSemaphoreTake(s_stats_mutex, portMAX_DELAY);
+            s_view_page = 0;
+            xSemaphoreGive(s_stats_mutex);
+        }
+
         clear_screen(bg);
-        draw_text_scaled(8, 12, "WIFI+BT LOAD", accent, bg, scale);
 
-        snprintf(line, sizeof(line), "WIFI 2.4 %d%%", wifi.load_percent);
-        draw_text_scaled(8, 48, line, fg, bg, scale);
-        snprintf(line, sizeof(line), "APS %u CH %u", (unsigned int)wifi.ap_count, (unsigned int)wifi.unique_channels);
-        draw_text_scaled(8, 72, line, fg, bg, scale);
-        snprintf(line, sizeof(line), "RSSI %d/%d", wifi.strongest_rssi, wifi.avg_rssi);
-        draw_text_scaled(8, 96, line, fg, bg, scale);
+        if (view_page == 0) {
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 4, "WIFI+BT LOAD", accent, bg, scale_dashboard);
 
-        snprintf(line, sizeof(line), "BT LOAD %d%%", bt.load_percent);
-        draw_text_scaled(8, 136, line, accent, bg, scale);
-        snprintf(line, sizeof(line), "ADV %u DEV %u", (unsigned int)bt.adv_per_sec, (unsigned int)bt.unique_devices);
-        draw_text_scaled(8, 160, line, fg, bg, scale);
-        snprintf(line, sizeof(line), "STATE %s", bt.state[0] ? bt.state : "INIT");
-        draw_text_scaled(8, 184, line, fg, bg, scale);
+            snprintf(line, sizeof(line), "WIFI 2.4 %d%%", wifi.load_percent);
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 40, line, fg, bg, scale_dashboard);
+            snprintf(line, sizeof(line), "APS %u CH %u", (unsigned int)wifi.ap_count, (unsigned int)wifi.unique_channels);
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 64, line, fg, bg, scale_dashboard);
+            snprintf(line, sizeof(line), "RSSI %d/%d", wifi.strongest_rssi, wifi.avg_rssi);
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 88, line, fg, bg, scale_dashboard);
+
+            snprintf(line, sizeof(line), "BT LOAD %d%%", bt.load_percent);
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 128, line, accent, bg, scale_dashboard);
+            snprintf(line, sizeof(line), "ADV %u DEV %u", (unsigned int)bt.adv_per_sec, (unsigned int)bt.unique_devices);
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 152, line, fg, bg, scale_dashboard);
+            snprintf(line, sizeof(line), "STATE %s", bt.state[0] ? bt.state : "INIT");
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 176, line, fg, bg, scale_dashboard);
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 212, "TOUCH FOR LIST", dim, bg, 1);
+        } else {
+            size_t list_page = view_page - 1;
+            size_t start = list_page * LIST_LINES_PER_PAGE;
+            size_t end = start + LIST_LINES_PER_PAGE;
+            size_t row = 0;
+            size_t idx;
+
+            if (end > total_entries) {
+                end = total_entries;
+            }
+
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 4, "DEVICE LIST", accent, bg, 2);
+            snprintf(line, sizeof(line), "PAGE %u/%u TOUCH NEXT",
+                     (unsigned int)view_page, (unsigned int)(total_pages - 1));
+            draw_text_scaled(SAFE_X + 2, SAFE_Y + 30, line, dim, bg, 1);
+
+            if (total_entries == 0) {
+                draw_text_scaled(SAFE_X + 2, SAFE_Y + 64, "NO DEVICES YET", fg, bg, 1);
+            } else {
+                for (idx = start; idx < end; ++idx, ++row) {
+                    int y = SAFE_Y + 52 + (int)row * 18;
+                    if (idx < wifi_count) {
+                        snprintf(line, sizeof(line), "W %3d %s", wifi_list[idx].rssi, wifi_list[idx].name);
+                    } else {
+                        size_t bt_idx = idx - wifi_count;
+                        snprintf(line, sizeof(line), "B %3d %s", bt_list[bt_idx].rssi, bt_list[bt_idx].name);
+                    }
+                    draw_text_scaled(SAFE_X + 2, y, line, fg, bg, 1);
+                }
+            }
+        }
 
         flush_screen();
         ESP_LOGI(TAG, "WIFI24=%d%% AP=%u UNI_CH=%u RSSI_S=%d RSSI_A=%d | BT=%d%% ADV_S=%u UNI=%u STATE=%s",
@@ -543,6 +883,12 @@ void app_main(void)
     }
     memset(&s_wifi_stats, 0, sizeof(s_wifi_stats));
     memset(&s_bt_stats, 0, sizeof(s_bt_stats));
+    memset(s_wifi_devices, 0, sizeof(s_wifi_devices));
+    memset(s_bt_devices, 0, sizeof(s_bt_devices));
+    s_wifi_device_count = 0;
+    s_bt_device_count = 0;
+    s_view_page = 0;
+    s_bt_seen_counter = 0;
     strncpy(s_bt_stats.state, "INIT", sizeof(s_bt_stats.state) - 1);
 
     bsp_display_init(&s_io_handle, &s_panel_handle, LCD_W * LCD_H * sizeof(uint16_t));
@@ -552,9 +898,16 @@ void app_main(void)
 
     ESP_ERROR_CHECK(wifi_monitor_init());
     ESP_ERROR_CHECK(bt_monitor_init());
+    err = touch_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "touch init failed, continuing without touch");
+    }
 
     xTaskCreate(wifi_scan_task, "wifi_scan_task", 8192, NULL, 5, NULL);
     xTaskCreate(bt_metrics_task, "bt_metrics_task", 4096, NULL, 5, NULL);
+    if (s_touch_ready) {
+        xTaskCreate(touch_task, "touch_task", 4096, NULL, 6, NULL);
+    }
     xTaskCreate(display_task, "display_task", 12288, NULL, 4, NULL);
 
     while (true) {
